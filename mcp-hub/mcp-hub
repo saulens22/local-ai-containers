@@ -1,0 +1,394 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+
+ROOT = Path(os.environ.get("MCP_ROOT", "/data"))
+REGISTRY_DIR = ROOT / "registry"
+CONFIG_DIR = ROOT / "config"
+VENV_DIR = ROOT / "venvs"
+NODE_DIR = ROOT / "node"
+CACHE_DIR = ROOT / "cache"
+PIP_CACHE_DIR = Path(os.environ.get("PIP_CACHE_DIR", str(CACHE_DIR / "pip")))
+UV_CACHE_DIR = Path(os.environ.get("UV_CACHE_DIR", str(CACHE_DIR / "uv")))
+NPM_CACHE_DIR = Path(os.environ.get("NPM_CONFIG_CACHE", str(CACHE_DIR / "npm")))
+CONFIG_FILE = CONFIG_DIR / "servers.json"
+MANIFEST_VERSION = 1
+NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
+
+
+def die(message: str) -> "NoReturn":
+    print(f"[mcp-hub] error: {message}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def ensure_dirs() -> None:
+    for path in (REGISTRY_DIR, CONFIG_DIR, VENV_DIR, NODE_DIR, PIP_CACHE_DIR, UV_CACHE_DIR, NPM_CACHE_DIR):
+        path.mkdir(parents=True, exist_ok=True)
+
+
+def run(cmd: list[str], *, env: dict[str, str] | None = None, cwd: Path | None = None) -> None:
+    merged_env = os.environ.copy()
+    if env:
+        merged_env.update(env)
+    subprocess.run(cmd, check=True, env=merged_env, cwd=str(cwd) if cwd else None)
+
+
+def validate_name(name: str) -> str:
+    if not NAME_RE.match(name):
+        die("Names must match ^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
+    return name
+
+
+def manifest_path(name: str) -> Path:
+    return REGISTRY_DIR / f"{validate_name(name)}.json"
+
+
+def load_manifest(name: str) -> dict:
+    path = manifest_path(name)
+    if not path.exists():
+        die(f"Server '{name}' is not registered")
+    with path.open("r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if data.get("version") != MANIFEST_VERSION:
+        die(f"Unsupported manifest version for '{name}'")
+    return data
+
+
+def save_manifest(name: str, data: dict) -> None:
+    validate_name(name)
+    data["version"] = MANIFEST_VERSION
+    data["name"] = name
+    with manifest_path(name).open("w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+
+
+def manifest_summary(data: dict) -> str:
+    args = " ".join(data.get("args", []))
+    install_type = data.get("install", {}).get("type", "custom")
+    enabled = "enabled" if data.get("enabled", True) else "disabled"
+    return f"{data['name']:<20} {enabled:<8} {install_type:<8} {data['command']} {args}".rstrip()
+
+
+def iter_manifests() -> list[dict]:
+    manifests = []
+    for path in sorted(REGISTRY_DIR.glob("*.json")):
+        try:
+            with path.open("r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if data.get("version") == MANIFEST_VERSION:
+                manifests.append(data)
+        except Exception as exc:
+            print(f"[mcp-hub] warn: skipping {path.name}: {exc}", file=sys.stderr)
+    return manifests
+
+
+def render_config() -> dict:
+    ensure_dirs()
+    servers = {}
+    for data in iter_manifests():
+        if not data.get("enabled", True):
+            continue
+        server = {
+            "command": data["command"],
+            "args": data.get("args", []),
+            "transportType": data.get("transportType", "stdio"),
+        }
+        if data.get("env"):
+            server["env"] = data["env"]
+        servers[data["name"]] = server
+    config = {"mcpServers": servers}
+    with CONFIG_FILE.open("w", encoding="utf-8") as fh:
+        json.dump(config, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    return config
+
+
+def install_python(args: argparse.Namespace) -> None:
+    name = validate_name(args.name)
+    venv = VENV_DIR / name
+    if not venv.exists():
+        run([sys.executable, "-m", "venv", str(venv)])
+    pip = venv / "bin" / "pip"
+    run([str(pip), "install", "--upgrade", "pip", "setuptools", "wheel"])
+    run([str(pip), "install", args.package], env={"PIP_CACHE_DIR": str(PIP_CACHE_DIR)})
+    command = venv / "bin" / args.entrypoint
+    if not command.exists():
+        die(f"Entrypoint '{args.entrypoint}' was not created in {venv / 'bin'}")
+    manifest = {
+        "enabled": True,
+        "transportType": "stdio",
+        "command": str(command),
+        "args": normalize_server_args(args.server_args),
+        "env": {},
+        "install": {"type": "python", "package": args.package, "entrypoint": args.entrypoint},
+    }
+    save_manifest(name, manifest)
+    render_config()
+    print(f"[mcp-hub] installed python server '{name}' from {args.package}")
+
+
+def install_node(args: argparse.Namespace) -> None:
+    name = validate_name(args.name)
+    server_dir = NODE_DIR / name
+    server_dir.mkdir(parents=True, exist_ok=True)
+    package_json = server_dir / "package.json"
+    if not package_json.exists():
+        run(["npm", "init", "-y"], cwd=server_dir, env={"NPM_CONFIG_CACHE": str(NPM_CACHE_DIR)})
+    run(["npm", "install", "--save-exact", args.package], cwd=server_dir, env={"NPM_CONFIG_CACHE": str(NPM_CACHE_DIR)})
+    command = server_dir / "node_modules" / ".bin" / args.entrypoint
+    if not command.exists():
+        die(f"Entrypoint '{args.entrypoint}' was not created in {server_dir / 'node_modules/.bin'}")
+    manifest = {
+        "enabled": True,
+        "transportType": "stdio",
+        "command": str(command),
+        "args": normalize_server_args(args.server_args),
+        "env": {},
+        "install": {"type": "node", "package": args.package, "entrypoint": args.entrypoint},
+    }
+    save_manifest(name, manifest)
+    render_config()
+    print(f"[mcp-hub] installed node server '{name}' from {args.package}")
+
+
+def register_server(args: argparse.Namespace) -> None:
+    name = validate_name(args.name)
+    manifest = {
+        "enabled": True,
+        "transportType": args.transport,
+        "command": args.command,
+        "args": normalize_server_args(args.server_args),
+        "env": {},
+        "install": {"type": "custom"},
+    }
+    save_manifest(name, manifest)
+    render_config()
+    print(f"[mcp-hub] registered server '{name}'")
+
+
+def normalize_server_args(raw: list[str]) -> list[str]:
+    if raw and raw[0] == "--":
+        return raw[1:]
+    return raw
+
+
+def set_enabled(name: str, enabled: bool) -> None:
+    manifest = load_manifest(name)
+    manifest["enabled"] = enabled
+    save_manifest(name, manifest)
+    render_config()
+    state = "enabled" if enabled else "disabled"
+    print(f"[mcp-hub] {state} '{name}'")
+
+
+def set_env(args: argparse.Namespace) -> None:
+    manifest = load_manifest(args.name)
+    env_map = dict(manifest.get("env") or {})
+    for item in args.pairs:
+        if "=" not in item:
+            die(f"Invalid env assignment '{item}', expected KEY=VALUE")
+        key, value = item.split("=", 1)
+        if not key:
+            die("Environment variable names must not be empty")
+        env_map[key] = value
+    manifest["env"] = env_map
+    save_manifest(args.name, manifest)
+    render_config()
+    print(f"[mcp-hub] updated env for '{args.name}'")
+
+
+def unset_env(args: argparse.Namespace) -> None:
+    manifest = load_manifest(args.name)
+    env_map = dict(manifest.get("env") or {})
+    for key in args.keys:
+        env_map.pop(key, None)
+    manifest["env"] = env_map
+    save_manifest(args.name, manifest)
+    render_config()
+    print(f"[mcp-hub] removed env keys from '{args.name}'")
+
+
+def remove_server(name: str) -> None:
+    manifest = load_manifest(name)
+    install = manifest.get("install", {})
+    install_type = install.get("type")
+    if install_type == "python":
+        shutil.rmtree(VENV_DIR / name, ignore_errors=True)
+    elif install_type == "node":
+        shutil.rmtree(NODE_DIR / name, ignore_errors=True)
+    manifest_path(name).unlink(missing_ok=True)
+    render_config()
+    print(f"[mcp-hub] removed '{name}'")
+
+
+def print_list() -> None:
+    manifests = iter_manifests()
+    if not manifests:
+        print("(no MCP servers registered)")
+        return
+    for data in manifests:
+        print(manifest_summary(data))
+
+
+def print_show(name: str) -> None:
+    print(json.dumps(load_manifest(name), indent=2, sort_keys=True))
+
+
+def print_endpoints() -> None:
+    base = os.environ.get("MCP_PUBLIC_BASE_URL", "http://127.0.0.1:30008").rstrip("/")
+    config = render_config()
+    servers = config.get("mcpServers", {})
+    if not servers:
+        print("(no enabled MCP servers)")
+        return
+    for name in sorted(servers):
+        print(f"{name}:")
+        print(f"  SSE: {base}/servers/{name}/sse")
+        print(f"  MCP: {base}/servers/{name}/mcp")
+
+
+def serve_idle(port: int) -> None:
+    config = render_config()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path != "/status":
+                self.send_response(404)
+                self.end_headers()
+                return
+            body = json.dumps(
+                {
+                    "ok": True,
+                    "mode": "idle",
+                    "server_count": len(config.get("mcpServers", {})),
+                    "config": str(CONFIG_FILE),
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A003
+            return
+
+    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    server.serve_forever()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="mcp-hub")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("ensure-dirs")
+    sub.add_parser("render-config")
+    sub.add_parser("list")
+
+    show = sub.add_parser("show")
+    show.add_argument("name")
+
+    endpoints = sub.add_parser("endpoints")
+
+    serve_idle_parser = sub.add_parser("serve-idle")
+    serve_idle_parser.add_argument("--port", type=int, default=8080)
+
+    install_py = sub.add_parser("install-python")
+    install_py.add_argument("name")
+    install_py.add_argument("package")
+    install_py.add_argument("entrypoint")
+    install_py.add_argument("server_args", nargs=argparse.REMAINDER)
+
+    install_node_parser = sub.add_parser("install-node")
+    install_node_parser.add_argument("name")
+    install_node_parser.add_argument("package")
+    install_node_parser.add_argument("entrypoint")
+    install_node_parser.add_argument("server_args", nargs=argparse.REMAINDER)
+
+    register = sub.add_parser("register")
+    register.add_argument("name")
+    register.add_argument("command")
+    register.add_argument("server_args", nargs=argparse.REMAINDER)
+    register.add_argument("--transport", default="stdio")
+
+    enable = sub.add_parser("enable")
+    enable.add_argument("name")
+
+    disable = sub.add_parser("disable")
+    disable.add_argument("name")
+
+    remove = sub.add_parser("remove")
+    remove.add_argument("name")
+
+    env_set = sub.add_parser("set-env")
+    env_set.add_argument("name")
+    env_set.add_argument("pairs", nargs="+")
+
+    env_unset = sub.add_parser("unset-env")
+    env_unset.add_argument("name")
+    env_unset.add_argument("keys", nargs="+")
+
+    return parser
+
+
+def main() -> None:
+    ensure_dirs()
+    parser = build_parser()
+    args = parser.parse_args()
+
+    if args.command == "ensure-dirs":
+        return
+    if args.command == "render-config":
+        print(json.dumps(render_config(), indent=2, sort_keys=True))
+        return
+    if args.command == "list":
+        print_list()
+        return
+    if args.command == "show":
+        print_show(args.name)
+        return
+    if args.command == "endpoints":
+        print_endpoints()
+        return
+    if args.command == "serve-idle":
+        serve_idle(args.port)
+        return
+    if args.command == "install-python":
+        install_python(args)
+        return
+    if args.command == "install-node":
+        install_node(args)
+        return
+    if args.command == "register":
+        register_server(args)
+        return
+    if args.command == "enable":
+        set_enabled(args.name, True)
+        return
+    if args.command == "disable":
+        set_enabled(args.name, False)
+        return
+    if args.command == "remove":
+        remove_server(args.name)
+        return
+    if args.command == "set-env":
+        set_env(args)
+        return
+    if args.command == "unset-env":
+        unset_env(args)
+        return
+
+    parser.error(f"Unhandled command: {args.command}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,32 @@
+# Local environment
+.env
+
+# Git metadata
+.git/
+
+# Runtime state and large local assets
+data/
+odysseus/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Node
+node_modules/
+npm-debug.log*
+
+# OS / editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# Session / temp artifacts
+*.log
+tmp/
